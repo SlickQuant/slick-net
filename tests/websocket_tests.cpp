@@ -9,6 +9,7 @@
 #include <limits>
 #include <mutex>
 #include <vector>
+#include <stdexcept>
 #include <string>
 #include <algorithm>
 #include <charconv>
@@ -19,9 +20,19 @@
 
 #include <slick/net/websocket.hpp>
 #include <slick/net/detail/websocket_impl.hpp>
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
+#include <slick/dynamic_buffer.hpp>
+#include <slick/stream_buffer.hpp>
 
 namespace slick::net {
 
@@ -2480,6 +2491,8 @@ public:
     std::string url() const { return std::format("ws://127.0.0.1:{}/", port_); }
     // Upgrade requests read so far, held ones included
     int upgrade_requests() const noexcept { return upgrade_requests_.load(std::memory_order_acquire); }
+    // Code of the client's close frame, 0 until one arrives
+    int close_code() const noexcept { return close_code_.load(std::memory_order_acquire); }
 
     void release_handshakes() {
         boost::asio::post(ioc_, [this] {
@@ -2518,6 +2531,7 @@ private:
         for (;;) {
             buffer.clear();
             if (auto [ec, n] = co_await ws.async_read(buffer, token); ec) {
+                close_code_.store(ws.reason().code, std::memory_order_release);
                 co_return;
             }
             ws.text(ws.got_text());
@@ -2533,6 +2547,7 @@ private:
     boost::asio::steady_timer handshake_gate_;
     bool hold_handshakes_;  // server thread only once running
     std::atomic<int> upgrade_requests_{0};
+    std::atomic<int> close_code_{0};
     std::thread thread_;
 };
 
@@ -2590,6 +2605,103 @@ struct echo_order_checker {
     std::atomic<std::size_t> received{0};
     std::atomic_bool out_of_order{false};
 };
+
+// Rejects messages over 1 KiB
+struct small_flat_buffer : boost::beast::flat_buffer {
+    small_flat_buffer() : boost::beast::flat_buffer(1024) {}
+};
+
+// A message far larger than one read, which the server sends back in fragments, reaches onData whole,
+// and the message after it starts clean
+template<typename BufferT, typename... Backend>
+void expect_large_messages_echoed_whole(Backend... backend) {
+    local_websocket_echo_server server;
+    std::string large(200000, '\0');
+    for (std::size_t i = 0; i < large.size(); ++i) {
+        large[i] = static_cast<char>('a' + i % 26);
+    }
+    const std::string small = "tail";
+
+    std::vector<std::string> received;  // service thread until count is read
+    std::atomic<std::size_t> count{0};
+    Websocket<BufferT> ws(
+        server.url(),
+        []() {},
+        []() {},
+        [&](const char* data, std::size_t len) {
+            received.emplace_back(data, len);
+            count.fetch_add(1, std::memory_order_release);
+        },
+        [](std::string&&) {},
+        backend...
+    );
+    ws.open();
+    ws.send(large.data(), large.size());
+    ws.send(small.data(), small.size());
+
+    for (int i = 0; i < 500 && count.load(std::memory_order_acquire) < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(count.load(std::memory_order_acquire), 2u);
+    EXPECT_TRUE(received[0] == large) << "received " << received[0].size() << " bytes";
+    EXPECT_EQ(received[1], small);
+
+    ws.close();
+    for (int i = 0; i < 500 && ws.status() != Websocket<BufferT>::Status::DISCONNECTED; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// An exception from onData reports one error and closes the session, and the same object reconnects
+template<typename BufferT, typename... Backend>
+void expect_throwing_on_data_closes_session(Backend... backend) {
+    local_websocket_echo_server server;
+    std::atomic<int> connected_count{0};
+    std::atomic<int> disconnect_count{0};
+    std::atomic<int> error_count{0};
+    std::atomic<int> data_count{0};
+    std::string error;  // service thread until error_count is read
+    Websocket<BufferT> ws(
+        server.url(),
+        [&]() { connected_count.fetch_add(1, std::memory_order_release); },
+        [&]() { disconnect_count.fetch_add(1, std::memory_order_release); },
+        [&](const char*, std::size_t) {
+            if (data_count.fetch_add(1, std::memory_order_release) == 0) {
+                throw std::runtime_error("boom");
+            }
+        },
+        [&](std::string&& e) {
+            error = std::move(e);
+            error_count.fetch_add(1, std::memory_order_release);
+        },
+        backend...
+    );
+    const auto wait_until = [](auto pred) {
+        for (int i = 0; i < 500 && !pred(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pred();
+    };
+
+    ws.open();
+    ws.send("first", 5);
+    ASSERT_TRUE(wait_until([&]() { return disconnect_count.load(std::memory_order_acquire) == 1; }));
+    ASSERT_EQ(error_count.load(std::memory_order_acquire), 1);
+    EXPECT_NE(error.find("boom"), std::string::npos) << error;
+    EXPECT_EQ(ws.status(), Websocket<BufferT>::Status::DISCONNECTED);
+    EXPECT_TRUE(wait_until([&]() {
+        return server.close_code() == static_cast<int>(boost::beast::websocket::close_code::internal_error);
+    })) << "close code " << server.close_code();
+
+    ws.open();
+    ws.send("second", 6);
+    EXPECT_TRUE(wait_until([&]() { return data_count.load(std::memory_order_acquire) == 2; }));
+    EXPECT_EQ(connected_count.load(std::memory_order_acquire), 2);
+    EXPECT_EQ(error_count.load(std::memory_order_acquire), 1);
+
+    ws.close();
+    EXPECT_TRUE(wait_until([&]() { return ws.status() == Websocket<BufferT>::Status::DISCONNECTED; }));
+}
 
 } // namespace
 
@@ -2748,6 +2860,79 @@ TEST_F(WebsocketTest, ConcurrentSendsRacingWriteChainEndDeliverEveryMessageInOrd
 
     ws.close();
     EXPECT_TRUE(wait_for_condition([&]() { return ws.status() == Websocket<>::Status::DISCONNECTED; }));
+}
+
+// ======================== Read Loop Tests ========================
+
+TEST_F(WebsocketTest, LargeFragmentedMessageArrivesWholeInFlatBuffer) {
+    expect_large_messages_echoed_whole<boost::beast::flat_buffer>();
+}
+
+TEST_F(WebsocketTest, LargeFragmentedMessageArrivesWholeInStreamBuffer) {
+    expect_large_messages_echoed_whole<slick::dynamic_buffer<slick::stream_buffer>>(
+        std::make_shared<slick::stream_buffer>(1u << 20, 1u << 10));
+}
+
+TEST_F(WebsocketTest, MessageOverBufferMaxSizeReportsOneErrorAndDisconnects) {
+    local_websocket_echo_server server;
+    std::atomic<int> data_count{0};
+    std::atomic<int> error_count{0};
+    std::atomic<int> disconnect_count{0};
+    Websocket<small_flat_buffer> ws(
+        server.url(),
+        []() {},
+        [&]() { disconnect_count.fetch_add(1, std::memory_order_release); },
+        [&](const char*, std::size_t) { data_count.fetch_add(1, std::memory_order_release); },
+        [&](std::string&&) { error_count.fetch_add(1, std::memory_order_release); }
+    );
+    ws.open();
+    const std::string message(8192, 'x');
+    ws.send(message.data(), message.size());
+
+    EXPECT_TRUE(wait_for_condition([&]() { return disconnect_count.load(std::memory_order_acquire) == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(error_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(disconnect_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(data_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(ws.status(), Websocket<small_flat_buffer>::Status::DISCONNECTED);
+    EXPECT_TRUE(wait_for_condition([&]() {
+        return server.close_code() == static_cast<int>(boost::beast::websocket::close_code::too_big);
+    })) << "close code " << server.close_code();
+}
+
+// close() while the host is still resolving ends the session before it reaches the server
+TEST_F(WebsocketTest, CloseDuringResolveSendsNoUpgradeRequest) {
+    local_websocket_echo_server server;
+    std::atomic<int> connected_count{0};
+    std::atomic<int> disconnect_count{0};
+    Websocket<> ws(
+        server.url(),
+        [&]() { connected_count.fetch_add(1, std::memory_order_release); },
+        [&]() { disconnect_count.fetch_add(1, std::memory_order_release); },
+        [](const char*, std::size_t) {},
+        [](std::string&&) {}
+    );
+    detail::start_websocket_service();
+    // On the service thread, so the posted close() runs ahead of the resolve completion
+    boost::asio::post(detail::websocket_ioc(), [&]() {
+        ws.open();
+        boost::asio::post(detail::websocket_ioc(), [&]() { ws.close(); });
+    });
+
+    EXPECT_TRUE(wait_for_condition([&]() { return disconnect_count.load(std::memory_order_acquire) == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(server.upgrade_requests(), 0);
+    EXPECT_EQ(connected_count.load(std::memory_order_acquire), 0);
+}
+
+TEST_F(WebsocketTest, ThrowingOnDataClosesSessionWithFlatBuffer) {
+    expect_throwing_on_data_closes_session<boost::beast::flat_buffer>();
+}
+
+// Regression: the shared backend was never released, so a later open() stayed CONNECTING
+TEST_F(WebsocketTest, ThrowingOnDataClosesSessionWithStreamBuffer) {
+    expect_throwing_on_data_closes_session<slick::dynamic_buffer<slick::stream_buffer>>(
+        std::make_shared<slick::stream_buffer>(1u << 20, 1u << 10));
 }
 
 } // namespace slick::net

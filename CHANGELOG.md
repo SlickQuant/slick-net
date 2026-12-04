@@ -1,3 +1,17 @@
+# [v4.2.0] - 2026-12-03
+
+Builds are faster, and the public API is unchanged.
+
+## Changed
+- The WebSocket session is compiled once in the library instead of once per buffer type. This cuts library and custom-buffer compile times and roughly halves the Debug library size.
+- `detail/websocket_impl.hpp`, also reached through `SLICK_NET_WEBSOCKET_HEADER_ONLY`, no longer pulls in `<slick/net/tls.hpp>` or Beast's WebSocket, HTTP or SSL headers, or declares the global `beast`, `asio`, `http`, `websocket`, `ssl` and `tcp` aliases. Add them yourself if your code relied on them.
+- A message over the read buffer's `max_size()` still reports a `buffer overflow` error, and the connection now ends with a close handshake (code 1009) instead of being dropped.
+
+## Fixed
+- The 30 s connect timeout now applies to `wss://`, as it already did to `ws://`.
+- `close()` during DNS resolution now ends the session before it connects to the server.
+- An exception thrown by `onData` now reports through `onError` and closes the session (code 1011). Before, reading stopped while `status()` stayed `CONNECTED`, and a shared-buffer websocket could not reconnect.
+
 # [v4.1.1] - 2026-10-14
 
 Tracks the slick-stream-buffer-multiplexer v2.2.0 release. No code in this library changed, and no behaviour changes for existing `Websocket<>` backends.

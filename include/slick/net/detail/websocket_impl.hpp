@@ -1,47 +1,26 @@
 #pragma once
 
+// Websocket<BufferT> member definitions. Only what depends on BufferT lives here; the session itself is
+// detail::websocket_core, compiled into the library. Include Beast's WebSocket headers there, not here.
+
 #include <slick/net/websocket.hpp>
 #include <slick/net/logging.hpp>
-#include <slick/net/tls.hpp>
 #include <slick/net/detail/url.hpp>
-#include <slick/net/detail/write_chain_gate.hpp>
+#include <slick/net/detail/websocket_core.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 
-#include <boost/asio/as_tuple.hpp>
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/connect.hpp>
-#include <boost/asio/post.hpp>
-#include <boost/asio/ssl.hpp>
-#include <boost/asio/ssl/stream.hpp>
-#include <boost/asio/strand.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/http.hpp>
-#include <boost/beast/websocket.hpp>
-#include <boost/beast/websocket/ssl.hpp>
-#include <slick/queue.hpp>
+#include <boost/asio/io_context.hpp>
 
-#include <atomic>
-#include <cstring>
-#include <limits>
-#include <memory>
 #include <string>
-#include <thread>
+#include <string_view>
 #include <utility>
-
-namespace beast = boost::beast;
-namespace asio = boost::asio;
-namespace http = beast::http;
-namespace websocket = beast::websocket;
-namespace ssl = boost::asio::ssl;
-using tcp = boost::asio::ip::tcp;
 
 namespace slick::net::detail {
 
-asio::io_context& websocket_ioc() noexcept;
+boost::asio::io_context& websocket_ioc() noexcept;
 bool websocket_running() noexcept;
 void start_websocket_service();
 void stop_websocket_service();
@@ -76,80 +55,60 @@ template<typename T>
 concept is_shared_buffer = requires(T& b) { b.buffer_ptr(); b.buffer(); };
 
 template<typename BufferT>
-struct Websocket<BufferT>::Impl : public std::enable_shared_from_this<Websocket<BufferT>::Impl> {
+struct Websocket<BufferT>::Impl final : detail::websocket_core {
     using Status = typename Websocket<BufferT>::Status;
+    using core_status = detail::websocket_core::Status;
+    static_assert(static_cast<int>(Status::CONNECTING) == static_cast<int>(core_status::CONNECTING) &&
+                  static_cast<int>(Status::CONNECTED) == static_cast<int>(core_status::CONNECTED) &&
+                  static_cast<int>(Status::DISCONNECTING) == static_cast<int>(core_status::DISCONNECTING) &&
+                  static_cast<int>(Status::DISCONNECTED) == static_cast<int>(core_status::DISCONNECTED));
 
-    explicit Impl(
-        std::string url,
-        std::function<void()> onConnectedCallback,
-        std::function<void()> onDisconnectedCallback,
-        std::function<void(const char*, std::size_t)> onDataCallback,
-        std::function<void(std::string &&err)> onErrorCallback,
-        size_t write_buffer_size,
-        std::shared_ptr<BufferT> r_buffer);
-
-    void open();
-    bool close();
-    void send(const char* buffer, size_t len, bool is_binary = false, bool suppress_log = false);
+    Impl(std::string url,
+         std::function<void()> onConnectedCallback,
+         std::function<void()> onDisconnectedCallback,
+         std::function<void(const char*, std::size_t)> onDataCallback,
+         std::function<void(std::string &&err)> onErrorCallback,
+         std::size_t write_buffer_size,
+         std::shared_ptr<BufferT> r_buffer)
+        : detail::websocket_core(std::move(url), std::move(onConnectedCallback), std::move(onDisconnectedCallback),
+                                 std::move(onDataCallback), std::move(onErrorCallback), write_buffer_size,
+                                 is_shared_buffer<BufferT>)
+        , r_buffer_(std::move(r_buffer)) {
+    }
 
     Status status() const noexcept {
-        return status_.load(std::memory_order_relaxed);
-    }
-
-    void detach() noexcept {
-        detached_.store(true, std::memory_order_release);
-    }
-
-    bool is_detached() const noexcept {
-        return detached_.load(std::memory_order_relaxed);
-    }
-
-    bool session_started() const noexcept {
-        return session_started_.load(std::memory_order_acquire);
-    }
-
-    bool open_cancelled() const noexcept {
-        return open_cancelled_.load(std::memory_order_acquire);
-    }
-
-    void cancel_open() noexcept {
-        open_cancelled_.store(true, std::memory_order_release);
-    }
-
-    void mark_pending_open() noexcept {
-        status_.store(Status::CONNECTING, std::memory_order_release);
-    }
-
-    // Register a continuation to run once this impl can no longer touch the shared
-    // backend (its read loop has terminated). For non-shared buffers (flat_buffer),
-    // fires cb() immediately — there is no ordering constraint between sessions.
-    void set_on_buffer_released(std::function<void()> cb) {
-        if constexpr (is_shared_buffer<BufferT>) {
-            on_buffer_released_ = std::move(cb);
-            auto expected = ReleaseState::kActive;
-            if (!release_state_.compare_exchange_strong(expected, ReleaseState::kCallbackSet,
-                                                        std::memory_order_release,
-                                                        std::memory_order_acquire)) {
-                on_buffer_released_();
-            }
-        } else {
-            cb();
-        }
+        return static_cast<Status>(detail::websocket_core::status());
     }
 
 private:
-    friend class Websocket<BufferT>;
-    asio::awaitable<void> do_ws_session();
-    asio::awaitable<void> do_ws_session_ssl();
-    asio::awaitable<void> do_ws_session_plain();
-    void do_write();
-    std::pair<char*, uint32_t> next_queued_write();
-    void maybe_start_queued_write();
-    void on_write(beast::error_code ec, std::size_t bytes_transferred);
-    void on_read(beast::error_code ec, std::size_t bytes_transferred);
-    void on_close(beast::error_code ec);
+    std::size_t read_room() const override {
+        return r_buffer_->max_size() - r_buffer_->size();
+    }
 
-    void clear_read_buffer() {
+    // The first buffer is enough: a shorter one only means another read
+    boost::asio::mutable_buffer prepare(std::size_t n) override {
+        auto buffers = r_buffer_->prepare(n);
+        return boost::asio::mutable_buffer(*boost::asio::buffer_sequence_begin(buffers));
+    }
+
+    void commit(std::size_t n) override {
+        r_buffer_->commit(n);
+    }
+
+    void deliver(std::size_t n) override {
+        LOG_TRACE("<-- {}", std::string_view(static_cast<const char*>(r_buffer_->data().data()), n));
+        if constexpr (is_shared_buffer<BufferT>) {
+            // slick: consume() publishes a record and returns {data, length}
+            auto record = r_buffer_->consume(n);
+            this->on_data_((const char*)record.data, record.length);
+        } else {
+            // flat_buffer: read data before consume() discards it
+            this->on_data_(static_cast<const char*>(r_buffer_->data().data()), n);
+            r_buffer_->consume(n);
+        }
+    }
+
+    void clear_read_buffer() override {
         if constexpr (requires(BufferT& b) { b.clear(); }) {
             r_buffer_->clear();
         } else {
@@ -157,524 +116,8 @@ private:
         }
     }
 
-    // Mark the shared backend free for the next session. No-op for flat_buffer
-    // (each session owns its own fresh buffer — no handoff needed).
-    void release_buffer() noexcept {
-        if constexpr (is_shared_buffer<BufferT>) {
-            auto prev = release_state_.exchange(ReleaseState::kReleased, std::memory_order_acq_rel);
-            if (prev == ReleaseState::kCallbackSet) {
-                on_buffer_released_();
-            }
-        }
-    }
-
-private:
-    std::unique_ptr<websocket::stream<ssl::stream<beast::tcp_stream>>> wss_;
-    std::unique_ptr<websocket::stream<beast::tcp_stream>> ws_;
-    std::string url_;
-    std::string host_;
-    std::string path_;
-    uint_fast16_t port_ = -1;
-    bool use_ssl_ = true;
-    std::function<void()> on_connected_;
-    std::function<void()> on_diconnected_;
-    std::function<void(const char*, std::size_t)> on_data_;
-    std::function<void(std::string &&err)> on_error_;
-    std::atomic<Status> status_{ Status::DISCONNECTED };
-    slick::queue<char> w_buffer_;
     std::shared_ptr<BufferT> r_buffer_;
-    uint64_t w_cursor_{0};
-    // Owned while a write chain exists - a posted wakeup, a frame being written, or a chain parked
-    // until CONNECTED - so a send() that finds it owned posts no wakeup of its own.
-    detail::write_chain_gate write_chain_;
-    std::atomic_bool detached_{false};
-    // The write chain stopped before CONNECTED and waits for maybe_start_queued_write().
-    // Service thread only.
-    bool write_parked_{false};
-
-    enum class ReleaseState : uint8_t { kActive, kCallbackSet, kReleased };
-    std::atomic<ReleaseState> release_state_{ ReleaseState::kActive };
-    std::function<void()> on_buffer_released_;
-    std::atomic_bool session_started_{false};
-    std::atomic_bool open_cancelled_{false};
-    bool read_started_{false};
 };
-
-// ─── Impl method bodies (all template — safe to define in a header) ──────────
-
-template<typename BufferT>
-Websocket<BufferT>::Impl::Impl(
-    std::string url,
-    std::function<void()> onConnectedCallback,
-    std::function<void()> onDisconnectedCallback,
-    std::function<void(const char*, std::size_t)> onDataCallback,
-    std::function<void(std::string &&err)> onErrorCallback,
-    size_t write_buffer_size,
-    std::shared_ptr<BufferT> r_buffer)
-    : url_(std::move(url))
-    , on_connected_(std::move(onConnectedCallback))
-    , on_diconnected_(std::move(onDisconnectedCallback))
-    , on_data_(std::move(onDataCallback))
-    , on_error_(std::move(onErrorCallback))
-    , w_buffer_(write_buffer_size)
-    , r_buffer_(std::move(r_buffer))
-{
-    auto parts = detail::parse_websocket_url(url_);
-    host_ = std::move(parts.host);
-    path_ = std::move(parts.path);
-    port_ = parts.port;
-    use_ssl_ = parts.use_ssl;
-
-    if (use_ssl_) {
-        wss_ = std::make_unique<websocket::stream<ssl::stream<beast::tcp_stream>>>(
-            asio::make_strand(detail::websocket_ioc()), tls_context());
-    } else {
-        ws_ = std::make_unique<websocket::stream<beast::tcp_stream>>(
-            asio::make_strand(detail::websocket_ioc()));
-    }
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::open() {
-    if (open_cancelled_.load(std::memory_order_acquire) || is_detached()) {
-        // Deferred open that was cancelled or abandoned: forward buffer ownership.
-        Status expected = Status::CONNECTING;
-        status_.compare_exchange_strong(expected, Status::DISCONNECTED,
-                                        std::memory_order_acq_rel, std::memory_order_relaxed);
-        release_buffer();
-        return;
-    }
-    Status expected = Status::DISCONNECTED;
-    if (!status_.compare_exchange_strong(expected, Status::CONNECTING, std::memory_order_acq_rel)) {
-        if (expected != Status::CONNECTING || session_started_.exchange(true, std::memory_order_acq_rel)) {
-            if (expected == Status::CONNECTED) {
-                LOG_DEBUG("open: WebSocket {} already connected", url_);
-            }
-            else if (expected == Status::CONNECTING) {
-                LOG_DEBUG("open: WebSocket {} is connecting", url_);
-            }
-            else {
-                LOG_DEBUG("open: WebSocket {} is disconnecting", url_);
-            }
-            return;
-        }
-        // mark_pending_open() pre-set CONNECTING and we won the session_started_ exchange.
-    }
-    else {
-        session_started_.store(true, std::memory_order_release);
-    }
-    LOG_INFO("Opening WebSocket {}", url_);
-    asio::co_spawn(detail::websocket_ioc(), do_ws_session(),
-        [self = this->shared_from_this()](std::exception_ptr eptr) {
-            std::string err;
-            bool failed = false;
-            if (eptr) {
-                try {
-                    std::rethrow_exception(eptr);
-                } catch (const std::exception& e) {
-                    failed = true;
-                    err = e.what();
-                }
-            }
-            if (self->read_started_) {
-                if (failed) {
-                    self->close();
-                    self->status_.store(Status::DISCONNECTED, std::memory_order_release);
-                    if (detail::websocket_running() && !self->is_detached()) {
-                        self->on_error_(std::move(err));
-                        self->on_diconnected_();
-                    }
-                }
-                return;
-            }
-            const auto prev = self->status_.exchange(Status::DISCONNECTED, std::memory_order_acq_rel);
-            if (detail::websocket_running() && !self->is_detached()) {
-                if (failed && prev != Status::DISCONNECTING) {
-                    self->on_error_(std::move(err));
-                }
-                if (failed || prev == Status::DISCONNECTING) {
-                    self->on_diconnected_();
-                }
-            }
-            self->release_buffer();
-        });
-
-    detail::start_websocket_service();
-}
-
-template<typename BufferT>
-asio::awaitable<void> Websocket<BufferT>::Impl::do_ws_session() {
-    if (use_ssl_) {
-        return do_ws_session_ssl();
-    }
-    else {
-        return do_ws_session_plain();
-    }
-}
-
-template<typename BufferT>
-asio::awaitable<void> Websocket<BufferT>::Impl::do_ws_session_ssl() {
-    try {
-        if (status_.load(std::memory_order_relaxed) != Status::CONNECTING ||
-            open_cancelled_.load(std::memory_order_acquire) || is_detached()) {
-            LOG_DEBUG("Abort connect. WebSocket {} is not CONNECTING", url_);
-            Status expected = Status::CONNECTING;
-            status_.compare_exchange_strong(expected, Status::DISCONNECTED,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed);
-            co_return;
-        }
-        tcp::resolver resolver(asio::make_strand(detail::websocket_ioc()));
-        auto result = co_await resolver.async_resolve(host_, std::to_string(port_), asio::use_awaitable);
-
-        // Set SNI and the host name/IP the server certificate must match
-        if (auto ec = detail::set_tls_peer_host(wss_->next_layer().native_handle(), host_)) {
-            throw beast::system_error{ec};
-        }
-
-        beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
-        auto ep = co_await asio::async_connect(wss_->next_layer().lowest_layer(), result,
-                                               asio::use_awaitable);
-        // Keep host_ unchanged for reconnects; build the host header with the actual port.
-        const auto host_header = detail::format_authority(host_, ep.port());
-
-        beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
-        if (auto [ec] = co_await wss_->next_layer().async_handshake(
-                ssl::stream_base::client, asio::as_tuple(asio::use_awaitable)); ec) {
-            detail::throw_tls_handshake_error(wss_->next_layer().native_handle(), ec);
-        }
-
-        beast::get_lowest_layer(*wss_).expires_never();
-        wss_->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
-        wss_->set_option(websocket::stream_base::decorator(
-            [](websocket::request_type& req) {
-                req.set(http::field::user_agent,
-                    std::string(BOOST_BEAST_VERSION_STRING) + " websocket-client-coro");
-            }));
-
-        co_await wss_->async_handshake(host_header, path_, asio::use_awaitable);
-
-        if (!detail::websocket_running() ||
-            open_cancelled_.load(std::memory_order_acquire) || is_detached()) [[unlikely]] {
-            Status expected = Status::CONNECTING;
-            status_.compare_exchange_strong(expected, Status::DISCONNECTED,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed);
-            co_return;
-        }
-
-        Status expected = Status::CONNECTING;
-        if (!status_.compare_exchange_strong(expected, Status::CONNECTED,
-                                             std::memory_order_acq_rel, std::memory_order_relaxed)) [[unlikely]] {
-            co_return;
-        }
-
-        if (!is_detached()) {
-            on_connected_();
-        }
-
-        if (status_.load(std::memory_order_relaxed) != Status::CONNECTED || is_detached()) {
-            co_return;
-        }
-
-        // Discard any partial bytes a previous session left committed-but-unpublished.
-        clear_read_buffer();
-        maybe_start_queued_write();
-        read_started_ = true;
-        wss_->async_read(*r_buffer_,
-            beast::bind_front_handler(&Websocket<BufferT>::Impl::on_read, this->shared_from_this()));
-    }
-    catch (beast::system_error const& se) {
-        if (se.code() != websocket::error::closed) {
-            throw;
-        }
-    }
-}
-
-template<typename BufferT>
-asio::awaitable<void> Websocket<BufferT>::Impl::do_ws_session_plain() {
-    try {
-        if (status_.load(std::memory_order_relaxed) != Status::CONNECTING ||
-            open_cancelled_.load(std::memory_order_acquire) || is_detached()) {
-            LOG_DEBUG("Abort connect. WebSocket {} is not CONNECTING", url_);
-            Status expected = Status::CONNECTING;
-            status_.compare_exchange_strong(expected, Status::DISCONNECTED,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed);
-            co_return;
-        }
-        tcp::resolver resolver(asio::make_strand(detail::websocket_ioc()));
-        auto result = co_await resolver.async_resolve(host_, std::to_string(port_), asio::use_awaitable);
-
-        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(30));
-        auto ep = co_await beast::get_lowest_layer(*ws_).async_connect(result);
-        const auto host_header = detail::format_authority(host_, ep.port());
-
-        beast::get_lowest_layer(*ws_).expires_never();
-        ws_->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
-        ws_->set_option(websocket::stream_base::decorator(
-            [](websocket::request_type& req) {
-                req.set(http::field::user_agent,
-                    std::string(BOOST_BEAST_VERSION_STRING) + " websocket-client-coro");
-            }));
-
-        co_await ws_->async_handshake(host_header, path_, asio::use_awaitable);
-
-        if (!detail::websocket_running() ||
-            open_cancelled_.load(std::memory_order_acquire) || is_detached()) [[unlikely]] {
-            Status expected = Status::CONNECTING;
-            status_.compare_exchange_strong(expected, Status::DISCONNECTED,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed);
-            co_return;
-        }
-
-        Status expected = Status::CONNECTING;
-        if (!status_.compare_exchange_strong(expected, Status::CONNECTED,
-                                             std::memory_order_acq_rel, std::memory_order_relaxed)) [[unlikely]] {
-            co_return;
-        }
-
-        if (!is_detached()) {
-            on_connected_();
-        }
-
-        if (status_.load(std::memory_order_relaxed) != Status::CONNECTED || is_detached()) {
-            co_return;
-        }
-
-        clear_read_buffer();
-        maybe_start_queued_write();
-        read_started_ = true;
-        ws_->async_read(*r_buffer_,
-            beast::bind_front_handler(&Websocket<BufferT>::Impl::on_read, this->shared_from_this()));
-    }
-    catch (beast::system_error const& se) {
-        if (se.code() != websocket::error::closed) {
-            throw;
-        }
-    }
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::do_write() {
-    if (status_.load(std::memory_order_relaxed) != Status::CONNECTED) [[unlikely]] {
-        // Park with the write chain still owned, so sends queued while CONNECTING post no wakeups;
-        // maybe_start_queued_write() resumes the chain once the handshake reaches CONNECTED.
-        write_parked_ = true;
-        return;
-    }
-    auto [msg, len] = next_queued_write();
-    if (msg) {
-        bool is_binary = msg[0];
-        bool suppress_log = msg[1];
-        msg += 2;
-        len -= 2;
-
-        if (!suppress_log) {
-            LOG_DEBUG("--> {}", std::string_view(msg, len));
-        }
-
-        if (use_ssl_) {
-            wss_->binary(is_binary);
-            wss_->async_write(asio::buffer(msg, len),
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_write, this->shared_from_this()));
-        } else {
-            ws_->binary(is_binary);
-            ws_->async_write(asio::buffer(msg, len),
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_write, this->shared_from_this()));
-        }
-    }
-}
-
-// The next record for the write chain, or {nullptr, 0} once the queue is drained and the chain has ended.
-template<typename BufferT>
-std::pair<char*, uint32_t> Websocket<BufferT>::Impl::next_queued_write() {
-    auto record = w_buffer_.read(w_cursor_);
-    if (record.first) {
-        return record;
-    }
-    // The queue ran dry, so end the chain and look once more. Probing off a copy of the cursor keeps
-    // w_cursor_ on this record for the wakeup of a send() that claims the gate ahead of this probe.
-    auto cursor = w_cursor_;
-    if (!write_chain_.ended_or_reclaimed([&]() {
-            record = w_buffer_.read(cursor);
-            return record.first != nullptr;
-        })) {
-        return {nullptr, 0};
-    }
-    w_cursor_ = cursor;
-    return record;
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::maybe_start_queued_write() {
-    // Only a parked chain is resumed here. The gate may also be owned by a send() whose wakeup has not
-    // run yet; that wakeup starts the chain itself, and posting another would start a second one.
-    if (write_parked_) {
-        write_parked_ = false;
-        auto executor = use_ssl_ ? wss_->get_executor() : ws_->get_executor();
-        asio::post(executor, [self = this->shared_from_this()]() {
-            self->do_write();
-        });
-    }
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::on_write(beast::error_code ec, std::size_t bytes_transferred) {
-    boost::ignore_unused(bytes_transferred);
-    if(ec) {
-        if (detail::websocket_running() &&
-            status_.load(std::memory_order_relaxed) == Status::CONNECTED &&
-            ec != beast::websocket::error::closed &&
-            ec != asio::error::eof &&
-            ec != asio::error::operation_aborted &&
-            ec != ssl::error::stream_truncated &&
-            !(ec.value() == 995 && ec.category() == boost::system::system_category())) {
-            if (!is_detached()) {
-                on_error_(std::format("Failed to write {}", ec.message()));
-            }
-            close();
-        }
-        // The connection is going down, so end the chain without draining; a later send() starts a new one
-        write_chain_.abandon();
-        return;
-    }
-    do_write();
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::on_read(beast::error_code ec, std::size_t bytes_transferred) {
-    if(ec) {
-        if (detail::websocket_running() &&
-            status_.load(std::memory_order_relaxed) == Status::CONNECTED &&
-            ec != beast::websocket::error::closed &&
-            ec != asio::error::eof &&
-            ec != asio::error::operation_aborted &&
-            ec != ssl::error::stream_truncated &&
-            !(ec.value() == 995 && ec.category() == boost::system::system_category())) {
-            if (!is_detached()) {
-                on_error_(std::format("Failed to read {}", ec.message()));
-            }
-            close();
-        }
-        else if (status_.load(std::memory_order_relaxed) == Status::CONNECTED) {
-            status_.store(Status::DISCONNECTED, std::memory_order_release);
-            if (!is_detached()) {
-                on_diconnected_();
-            }
-        }
-        // Read loop terminated — hand the backend to the next session (no-op for flat_buffer).
-        release_buffer();
-        return;
-    }
-
-    if (detail::websocket_running() &&
-        status_.load(std::memory_order_relaxed) == Status::CONNECTED &&
-        !is_detached()) {
-        LOG_TRACE("<-- {}", std::string((const char*)r_buffer_->data().data(), bytes_transferred));
-        if constexpr (is_shared_buffer<BufferT>) {
-            // slick: consume() publishes a record and returns {data, length}
-            auto record = r_buffer_->consume(bytes_transferred);
-            on_data_((const char*)record.data, record.length);
-        } else {
-            // flat_buffer: read data before consume() discards it
-            on_data_((const char*)r_buffer_->data().data(), bytes_transferred);
-            r_buffer_->consume(bytes_transferred);
-        }
-
-        if (use_ssl_) {
-            wss_->async_read(*r_buffer_,
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_read, this->shared_from_this()));
-        } else {
-            ws_->async_read(*r_buffer_,
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_read, this->shared_from_this()));
-        }
-    }
-    else {
-        release_buffer();
-    }
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::on_close(beast::error_code ec) {
-    if (ec && detail::websocket_running() &&
-        ec != beast::websocket::error::closed &&
-        ec != asio::error::eof &&
-        ec != asio::error::operation_aborted &&
-        ec != ssl::error::stream_truncated &&
-        !(ec.value() == 995 && ec.category() == boost::system::system_category())) {
-        if (!is_detached()) {
-            on_error_(ec.message());
-        }
-    }
-
-    LOG_INFO("Websocket {} closed", url_);
-    status_.store(Status::DISCONNECTED, std::memory_order_release);
-    if (!is_detached()) {
-        on_diconnected_();
-    }
-}
-
-template<typename BufferT>
-bool Websocket<BufferT>::Impl::close() {
-    Status expected = status_.load(std::memory_order_relaxed);
-    do {
-        if (expected >= Status::DISCONNECTING) {
-            return false;
-        }
-    } while (!status_.compare_exchange_weak(expected, Status::DISCONNECTING,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed));
-    LOG_INFO("Closing {}", url_);
-    auto executor = use_ssl_ ? wss_->get_executor() : ws_->get_executor();
-    asio::post(executor, [self = this->shared_from_this(), was = expected]() {
-        if (was == Status::CONNECTING) {
-            if (self->use_ssl_) {
-                beast::get_lowest_layer(*self->wss_).close();
-            } else {
-                beast::get_lowest_layer(*self->ws_).close();
-            }
-            return;
-        }
-        if (self->use_ssl_) {
-            self->wss_->async_close(websocket::close_code::normal,
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_close, self));
-        } else {
-            self->ws_->async_close(websocket::close_code::normal,
-                beast::bind_front_handler(&Websocket<BufferT>::Impl::on_close, self));
-        }
-    });
-    return true;
-}
-
-template<typename BufferT>
-void Websocket<BufferT>::Impl::send(const char* buffer, size_t len, bool is_binary, bool suppress_log) {
-    if (status_.load(std::memory_order_relaxed) > Status::CONNECTED) {
-        LOG_WARN("WebSocket not connected, cannot send data.");
-        return;
-    }
-    if (len > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()) - 2u) {
-        const std::string err = "WebSocket send payload exceeds the maximum queue record size";
-        LOG_ERROR("{}", err);
-        if (!is_detached()) {
-            on_error_(std::string(err));
-        }
-        return;
-    }
-    auto l = static_cast<uint32_t>(len) + 2;
-    auto index = w_buffer_.reserve(l);
-    *w_buffer_[index] = static_cast<char>(is_binary);
-    *w_buffer_[index + 1] = static_cast<char>(suppress_log);
-    memcpy(w_buffer_[index + 2], buffer, len);
-    w_buffer_.publish(index, l);
-
-    // Coalesce wakeups: only the send that finds no write chain posts one, and the chain drains every
-    // record queued behind it. write_chain_gate is what makes leaving the record to a running chain
-    // safe against that chain ending on the record's heels - see the protocol note on the class.
-    if (write_chain_.claim_after_publish()) {
-        auto executor = use_ssl_ ? wss_->get_executor() : ws_->get_executor();
-        asio::post(executor, [self = this->shared_from_this()]() {
-            detail::count_websocket_write_wakeup();
-            self->do_write();
-        });
-    }
-}
 
 // ─── Websocket<BufferT> outer class method bodies ────────────────────────────
 

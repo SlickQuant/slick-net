@@ -17,7 +17,7 @@ if (LINK_STATICALLY)
 endif()
 
 project(slick-net
-    VERSION 4.1.1
+    VERSION 4.2.0
     LANGUAGES CXX
 )
 
@@ -104,6 +104,7 @@ add_library(slick-net STATIC
     src/http_stream.cpp
     src/tls.cpp
     src/websocket.cpp
+    src/websocket_session.cpp
     src/websocket_stream_buffer.cpp
     src/websocket_stream_buffer_multiplexer.cpp
     src/logging.cpp

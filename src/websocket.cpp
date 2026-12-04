@@ -2,6 +2,11 @@
 
 #include <boost/asio/executor_work_guard.hpp>
 
+#include <atomic>
+#include <thread>
+
+namespace asio = boost::asio;
+
 namespace {
     asio::io_context ioc_;
 

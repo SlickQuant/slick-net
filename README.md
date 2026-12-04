@@ -106,7 +106,7 @@ include(FetchContent)
 FetchContent_Declare(
     slick-net
     GIT_REPOSITORY https://github.com/SlickQuant/slick-net.git
-    GIT_TAG v4.1.1
+    GIT_TAG v4.2.0
 )
 FetchContent_MakeAvailable(slick-net)
 target_link_libraries(your_target PRIVATE slick::net)
@@ -609,6 +609,8 @@ ws.open(); // reconnects using the same URL and callbacks
 
 `open()` is also safe to call from within any callback (`onConnected`, `onDisconnected`, `onData`, `onError`) because the new connection is posted asynchronously and does not block the service thread.
 
+An exception thrown by `onData` ends the session. The error goes to `onError`, the connection closes with code 1011, and `onDisconnected` fires after.
+
 #### Rapid reconnect and the DISCONNECTING edge case
 
 If `open()` is called while the previous session is still in the `DISCONNECTING` state (i.e. before `close()` has fully completed), the library lets the old close finish in the background but **suppresses `onDisconnected` for that session** — the callback is replaced with a no-op so only the new session's events reach the caller.
@@ -677,6 +679,10 @@ while (true) {
 ```
 
 #### Custom buffer types
+
+A custom buffer needs `max_size()`, `size()`, `prepare()`, `commit()`, `consume()` and a
+contiguous `data()`. Only this buffer glue is instantiated per type. The session itself is
+compiled into the library.
 
 For custom buffer types, the compiler must see the template method definitions. Keep
 normal application files on `<slick/net/websocket.hpp>`, and add one explicit
