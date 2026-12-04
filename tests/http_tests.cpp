@@ -27,6 +27,7 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
 #include <boost/asio/write.hpp>
 #include <format>
 #include <stdexcept>
@@ -192,6 +193,14 @@ private:
     std::atomic<int> answered_requests_{0};
     std::thread thread_;
 };
+
+// Runs a request coroutine to completion; an exception it throws propagates to the test
+Http::Response run_awaitable(boost::asio::awaitable<Http::Response> request) {
+    boost::asio::io_context ioc;
+    auto response = boost::asio::co_spawn(ioc, std::move(request), boost::asio::use_future);
+    ioc.run();
+    return response.get();
+}
 
 // An io_context run by a thread of its own, for callbacks and streams that should not run on a shared service
 struct executor_thread {
@@ -531,18 +540,11 @@ TEST_F(HttpTest, SyncGet_BasicRequest) {
 }
 
 TEST_F(HttpTest, SyncGet_PlainHttp) {
-    // Test plain HTTP (non-SSL) connection
-    auto response = Http::get("http://httpbun.com/get");
+    local_echo_server server;
+    auto response = Http::get(std::format("http://127.0.0.1:{}/get", server.port()));
 
-    EXPECT_TRUE(response.is_ok()) << "Status: " << response.result_code << ", Response: " << response.result_text;
     EXPECT_EQ(response.result_code, 200);
-    EXPECT_FALSE(response.result_text.empty());
-
-    // Verify it's valid JSON
-    EXPECT_NO_THROW({
-        auto json = nlohmann::json::parse(response.result_text);
-        EXPECT_TRUE(json.contains("url"));
-    });
+    EXPECT_EQ(response.result_text, "GET /get");
 }
 
 TEST_F(HttpTest, SyncGet_WithCustomHeaders) {
@@ -598,23 +600,13 @@ TEST_F(HttpTest, SyncPost_JsonData) {
 }
 
 TEST_F(HttpTest, SyncPost_PlainHttp) {
-    // Test plain HTTP (non-SSL) POST request
-    nlohmann::json post_data = {
-        {"test", "plain http post"},
-        {"value", 42}
-    };
+    local_echo_server server;
+    const auto body = nlohmann::json({{"test", "plain http post"}, {"value", 42}}).dump();
+    auto response = Http::post(std::format("http://127.0.0.1:{}/post", server.port()),
+                               body, {{"Content-Type", "application/json"}});
 
-    auto response = Http::post("http://httpbun.com/post",
-                               post_data.dump(),
-                               {{"Content-Type", "application/json"}});
-
-    EXPECT_TRUE(response.is_ok()) << "Status: " << response.result_code << ", Response: " << response.result_text;
     EXPECT_EQ(response.result_code, 200);
-
-    auto json = nlohmann::json::parse(response.result_text);
-    EXPECT_TRUE(json.contains("json"));
-    EXPECT_EQ(json["json"]["test"], "plain http post");
-    EXPECT_EQ(json["json"]["value"], 42);
+    EXPECT_EQ(response.result_text, "POST /post " + body);
 }
 
 TEST_F(HttpTest, SyncPost_EmptyBody) {
@@ -663,22 +655,13 @@ TEST_F(HttpTest, SyncPut_UpdateResource) {
 }
 
 TEST_F(HttpTest, SyncPut_PlainHttp) {
-    // Test plain HTTP (non-SSL) PUT request
-    nlohmann::json put_data = {
-        {"updated", true},
-        {"timestamp", 1234567890}
-    };
+    local_echo_server server;
+    const auto body = nlohmann::json({{"updated", true}, {"timestamp", 1234567890}}).dump();
+    auto response = Http::put(std::format("http://127.0.0.1:{}/put", server.port()),
+                              body, {{"Content-Type", "application/json"}});
 
-    auto response = Http::put("http://httpbun.com/put",
-                              put_data.dump(),
-                              {{"Content-Type", "application/json"}});
-
-    EXPECT_TRUE(response.is_ok()) << "Status: " << response.result_code << ", Response: " << response.result_text;
     EXPECT_EQ(response.result_code, 200);
-
-    auto json = nlohmann::json::parse(response.result_text);
-    EXPECT_TRUE(json.contains("json"));
-    EXPECT_EQ(json["json"]["updated"], true);
+    EXPECT_EQ(response.result_text, "PUT /put " + body);
 }
 
 // ======================== Synchronous PATCH Tests ========================
@@ -757,23 +740,20 @@ TEST_F(HttpTest, AsyncGet_BasicRequest) {
 }
 
 TEST_F(HttpTest, AsyncGet_PlainHttp) {
-    // Test plain HTTP (non-SSL) async GET request
+    local_echo_server server;
     std::atomic<bool> completed{false};
     Http::Response async_response;
 
     Http::async_get([&](Http::Response&& response) {
         async_response = std::move(response);
         completed.store(true);
-    }, "http://httpbun.com/get");
+    }, std::format("http://127.0.0.1:{}/get", server.port()));
 
-    EXPECT_TRUE(wait_for_condition([&]() { return completed.load(); },
+    ASSERT_TRUE(wait_for_condition([&]() { return completed.load(); },
                                     std::chrono::seconds(10)));
 
-    EXPECT_TRUE(async_response.is_ok()) << "Status: " << async_response.result_code;
     EXPECT_EQ(async_response.result_code, 200);
-
-    auto json = nlohmann::json::parse(async_response.result_text);
-    EXPECT_TRUE(json.contains("url"));
+    EXPECT_EQ(async_response.result_text, "GET /get");
 }
 
 TEST_F(HttpTest, AsyncGet_WithHeaders) {
@@ -2116,37 +2096,11 @@ TEST_F(HttpTest, AwaitableGet_BasicRequest) {
 }
 
 TEST_F(HttpTest, AwaitableGet_PlainHttp) {
-    boost::asio::io_context ioc;
-    Http::Response awaitable_response;
-    std::atomic<bool> completed{false};
+    local_echo_server server;
+    const auto response = run_awaitable(Http::async_get(std::format("http://127.0.0.1:{}/get", server.port())));
 
-    auto test_coro = [&]() -> boost::asio::awaitable<void> {
-        awaitable_response = co_await Http::async_get("http://httpbun.com/get");
-        completed.store(true);
-    };
-
-    boost::asio::co_spawn(
-        ioc,
-        test_coro(),
-        [](std::exception_ptr e) {
-            if (e) {
-                try {
-                    std::rethrow_exception(e);
-                } catch (const std::exception& ex) {
-                    FAIL() << "Exception in coroutine: " << ex.what();
-                }
-            }
-        }
-    );
-
-    ioc.run();
-
-    EXPECT_TRUE(completed.load());
-    EXPECT_TRUE(awaitable_response.is_ok()) << "Status: " << awaitable_response.result_code;
-    EXPECT_EQ(awaitable_response.result_code, 200);
-
-    auto json = nlohmann::json::parse(awaitable_response.result_text);
-    EXPECT_TRUE(json.contains("url"));
+    EXPECT_EQ(response.result_code, 200);
+    EXPECT_EQ(response.result_text, "GET /get");
 }
 
 TEST_F(HttpTest, AwaitableGet_WithCustomHeaders) {
@@ -2266,47 +2220,13 @@ TEST_F(HttpTest, AwaitablePost_JsonData) {
 }
 
 TEST_F(HttpTest, AwaitablePost_PlainHttp) {
-    boost::asio::io_context ioc;
-    Http::Response awaitable_response;
-    std::atomic<bool> completed{false};
+    local_echo_server server;
+    const auto body = nlohmann::json({{"test", "awaitable plain http post"}, {"value", 42}}).dump();
+    const auto response = run_awaitable(Http::async_post(
+        std::format("http://127.0.0.1:{}/post", server.port()), body, {{"Content-Type", "application/json"}}));
 
-    nlohmann::json post_data = {
-        {"test", "awaitable plain http post"},
-        {"value", 42}
-    };
-
-    auto test_coro = [&]() -> boost::asio::awaitable<void> {
-        awaitable_response = co_await Http::async_post(
-            "http://httpbun.com/post",
-            post_data.dump(),
-            {{"Content-Type", "application/json"}}
-        );
-        completed.store(true);
-    };
-
-    boost::asio::co_spawn(
-        ioc,
-        test_coro(),
-        [](std::exception_ptr e) {
-            if (e) {
-                try {
-                    std::rethrow_exception(e);
-                } catch (const std::exception& ex) {
-                    FAIL() << "Exception in coroutine: " << ex.what();
-                }
-            }
-        }
-    );
-
-    ioc.run();
-
-    EXPECT_TRUE(completed.load());
-    EXPECT_TRUE(awaitable_response.is_ok()) << "Status: " << awaitable_response.result_code;
-    EXPECT_EQ(awaitable_response.result_code, 200);
-
-    auto json = nlohmann::json::parse(awaitable_response.result_text);
-    EXPECT_TRUE(json.contains("json"));
-    EXPECT_EQ(json["json"]["test"], "awaitable plain http post");
+    EXPECT_EQ(response.result_code, 200);
+    EXPECT_EQ(response.result_text, "POST /post " + body);
 }
 
 // ======================== Awaitable PUT Tests ========================
@@ -2357,47 +2277,13 @@ TEST_F(HttpTest, AwaitablePut_UpdateResource) {
 }
 
 TEST_F(HttpTest, AwaitablePut_PlainHttp) {
-    boost::asio::io_context ioc;
-    Http::Response awaitable_response;
-    std::atomic<bool> completed{false};
+    local_echo_server server;
+    const auto body = nlohmann::json({{"updated", true}, {"timestamp", 1234567890}}).dump();
+    const auto response = run_awaitable(Http::async_put(
+        std::format("http://127.0.0.1:{}/put", server.port()), body, {{"Content-Type", "application/json"}}));
 
-    nlohmann::json put_data = {
-        {"updated", true},
-        {"timestamp", 1234567890}
-    };
-
-    auto test_coro = [&]() -> boost::asio::awaitable<void> {
-        awaitable_response = co_await Http::async_put(
-            "http://httpbun.com/put",
-            put_data.dump(),
-            {{"Content-Type", "application/json"}}
-        );
-        completed.store(true);
-    };
-
-    boost::asio::co_spawn(
-        ioc,
-        test_coro(),
-        [](std::exception_ptr e) {
-            if (e) {
-                try {
-                    std::rethrow_exception(e);
-                } catch (const std::exception& ex) {
-                    FAIL() << "Exception in coroutine: " << ex.what();
-                }
-            }
-        }
-    );
-
-    ioc.run();
-
-    EXPECT_TRUE(completed.load());
-    EXPECT_TRUE(awaitable_response.is_ok()) << "Status: " << awaitable_response.result_code;
-    EXPECT_EQ(awaitable_response.result_code, 200);
-
-    auto json = nlohmann::json::parse(awaitable_response.result_text);
-    EXPECT_TRUE(json.contains("json"));
-    EXPECT_EQ(json["json"]["updated"], true);
+    EXPECT_EQ(response.result_code, 200);
+    EXPECT_EQ(response.result_text, "PUT /put " + body);
 }
 
 // ======================== Awaitable PATCH Tests ========================
