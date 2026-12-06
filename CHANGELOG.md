@@ -1,4 +1,4 @@
-# [v4.2.0] - 2026-12-03
+# [v4.2.0] - unreleased
 
 Builds are faster, and the public API is unchanged.
 
@@ -6,6 +6,9 @@ Builds are faster, and the public API is unchanged.
 - The WebSocket session is compiled once in the library instead of once per buffer type. This cuts library and custom-buffer compile times and roughly halves the Debug library size.
 - `detail/websocket_impl.hpp`, also reached through `SLICK_NET_WEBSOCKET_HEADER_ONLY`, no longer pulls in `<slick/net/tls.hpp>` or Beast's WebSocket, HTTP or SSL headers, or declares the global `beast`, `asio`, `http`, `websocket`, `ssl` and `tcp` aliases. Add them yourself if your code relied on them.
 - A message over the read buffer's `max_size()` still reports a `buffer overflow` error, and the connection now ends with a close handshake (code 1009) instead of being dropped.
+- **Dependency bump**: `slick-stream-buffer-multiplexer` 2.2.1 is now required (was 2.2.0), which raises the floors to `slick-stream-buffer` 2.1.1 and `slick-queue` 2.5.0.
+- Inherited from those releases: creating a named shared-memory segment works again on Windows x86, and a record queue or queue producer name that collides with a `slick::spsc_queue` segment now fails with a dedicated error.
+- The examples build against `slick-logger` 2.4.1 (was 2.2.1).
 
 ## Fixed
 - The 30 s connect timeout now applies to `wss://`, as it already did to `ws://`.
