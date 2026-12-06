@@ -1,4 +1,17 @@
-# [v4.2.0] - unreleased
+# [v4.3.0] - unreleased
+
+Adds `HttpSession`, one keep-alive HTTP connection reused across requests, and response headers on `Http::Response`.
+
+## Added
+- `HttpSession` (`<slick/net/http_session.hpp>`): one persistent HTTP/1.1 connection to an origin, reused by every request made through it, one request at a time in call order. Three ways to call it: blocking `request()`, callback `async_request()`, coroutine `co_request()`. `close()` ends the session early. `Options` sets the timeout (30 s, for name lookup, connect, handshake and the exchange), the body limit (16 MiB) and two optional pacing hooks, `reserve_connection` and `reserve_request`, each returning the earliest time its step may start. A request is never replayed, not even when the peer had already closed what looked like an idle keep-alive connection. Thread-safe.
+- `Http::Response::headers`: the response headers, in the order the server sent them, filled by `Http`, `HttpSession` and the `HttpStream` `onResponse` callback.
+- `Http::Response::transport_error`: why a request produced no HTTP response, such as a timeout or a closed session. `HttpSession` fills it in and leaves `result_code` at 0.
+- `HttpStream` takes an optional `onResponse(const Http::Response&)` as its last constructor argument. It runs once the response header has arrived, with the status code, reason and headers, before the body is read. For a status other than 200 it also carries the error body, capped at 64 KiB and read with a 30 s deadline of its own, since a stream has no read timeout. The session then reports the failure through `onError` instead of `onConnected`.
+
+## Changed
+- A Debug install of the static library goes to `debug/lib` and a Release install to `lib`, so a Debug and a Release install can share one prefix.
+
+# [v4.2.0] - 2026-12-05
 
 Builds are faster, and the public API is unchanged.
 

@@ -27,6 +27,8 @@ public:
         uint32_t result_code = 0;
         std::string reason;
         std::string result_text;
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string transport_error;
 
         bool is_ok() const noexcept {
             return result_code >= 200 && result_code < 300;

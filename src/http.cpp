@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <utility>
@@ -94,6 +95,10 @@ namespace {
         response.result_code = static_cast<uint32_t>(res.result_int());
         response.reason = std::string(res.reason());
         response.result_text = std::move(res.body());
+        response.headers.reserve(static_cast<std::size_t>(std::distance(res.base().begin(), res.base().end())));
+        for (const auto& field : res.base()) {
+            response.headers.emplace_back(field.name_string(), field.value());
+        }
         return response;
     }
 

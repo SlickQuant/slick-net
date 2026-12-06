@@ -17,6 +17,7 @@
 #include <boost/asio/awaitable.hpp>
 
 #include <slick/net/detail/sse_parser.hpp>
+#include <slick/net/http.hpp>
 
 namespace slick::net {
 
@@ -29,7 +30,8 @@ public:
         std::function<void()> &&onDisconnectedCallback,
         std::function<void(const char*, std::size_t)> &&onDataCallback,
         std::function<void(std::string err)> &&onErrorCallback,
-        std::vector<std::pair<std::string, std::string>>&& headers = {}
+        std::vector<std::pair<std::string, std::string>>&& headers = {},
+        std::function<void(const Http::Response&)> onResponse = {}
     );
 
     // Runs the stream on executor instead of the shared service, e.g. an io_context the caller runs or a
@@ -45,7 +47,8 @@ public:
         std::function<void()> &&onDisconnectedCallback,
         std::function<void(const char*, std::size_t)> &&onDataCallback,
         std::function<void(std::string err)> &&onErrorCallback,
-        std::vector<std::pair<std::string, std::string>>&& headers = {}
+        std::vector<std::pair<std::string, std::string>>&& headers = {},
+        std::function<void(const Http::Response&)> onResponse = {}
     );
 
     ~HttpStream();
@@ -119,6 +122,7 @@ private:
     std::function<void()> on_disconnected_;
     std::function<void(const char*, std::size_t)> on_data_;
     std::function<void(std::string err)> on_error_;
+    std::function<void(const Http::Response&)> on_response_;
     boost::asio::any_io_executor executor_;  // Strand this stream's sessions and close() run on
     const bool use_service_;                 // executor_ is a strand of the shared service
     // The generation, the number of open() calls that started a session, above the Status in the lowest two bits.

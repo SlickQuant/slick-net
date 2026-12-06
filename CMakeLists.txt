@@ -17,7 +17,7 @@ if (LINK_STATICALLY)
 endif()
 
 project(slick-net
-    VERSION 4.2.0
+    VERSION 4.3.0
     LANGUAGES CXX
 )
 
@@ -101,6 +101,7 @@ message(STATUS "Beast ${boost_beast_VERSION}: ${boost_beast_DIR}")
 
 add_library(slick-net STATIC
     src/http.cpp
+    src/http_session.cpp
     src/http_stream.cpp
     src/tls.cpp
     src/websocket.cpp
@@ -205,7 +206,9 @@ endif()
 install(DIRECTORY include/ DESTINATION include)
 
 # Install targets and create CMake config files
-install(TARGETS slick-net EXPORT slick-net-targets INCLUDES DESTINATION include)
+install(TARGETS slick-net EXPORT slick-net-targets
+    ARCHIVE DESTINATION $<IF:$<CONFIG:Debug>,debug/lib,lib>
+    INCLUDES DESTINATION include)
 
 install(EXPORT slick-net-targets
     FILE slick-net-targets.cmake

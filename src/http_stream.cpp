@@ -163,9 +163,10 @@ HttpStream::HttpStream(
     std::function<void()> &&onDisconnectedCallback,
     std::function<void(const char*, std::size_t)> &&onDataCallback,
     std::function<void(std::string err)> &&onErrorCallback,
-    std::vector<std::pair<std::string, std::string>>&& headers)
+    std::vector<std::pair<std::string, std::string>>&& headers,
+    std::function<void(const Http::Response&)> onResponse)
     : HttpStream(asio::any_io_executor{}, std::move(url), std::move(onConnectedCallback), std::move(onDisconnectedCallback),
-                 std::move(onDataCallback), std::move(onErrorCallback), std::move(headers)) {
+                 std::move(onDataCallback), std::move(onErrorCallback), std::move(headers), std::move(onResponse)) {
 }
 
 HttpStream::HttpStream(
@@ -175,13 +176,15 @@ HttpStream::HttpStream(
     std::function<void()> &&onDisconnectedCallback,
     std::function<void(const char*, std::size_t)> &&onDataCallback,
     std::function<void(std::string err)> &&onErrorCallback,
-    std::vector<std::pair<std::string, std::string>>&& headers)
+    std::vector<std::pair<std::string, std::string>>&& headers,
+    std::function<void(const Http::Response&)> onResponse)
     : url_(std::move(url))
     , headers_(std::move(headers))
     , on_connected_(std::move(onConnectedCallback))
     , on_disconnected_(std::move(onDisconnectedCallback))
     , on_data_(std::move(onDataCallback))
     , on_error_(std::move(onErrorCallback))
+    , on_response_(std::move(onResponse))
     // The strand serializes this stream's sessions and close() even on a multi-threaded executor
     , executor_(executor ? asio::any_io_executor(asio::make_strand(executor)) : asio::any_io_executor(asio::make_strand(ioc_)))
     , use_service_(!executor) {
@@ -474,11 +477,39 @@ asio::awaitable<bool> HttpStream::stream_response(std::uint64_t generation, Stre
 
     auto& res = parser.get();
 
+    // Filled only for a client that asked for it; a stream without on_response_ skips all of this
+    Http::Response metadata;
+    if (on_response_) {
+        metadata.result_code = static_cast<std::uint32_t>(res.result_int());
+        metadata.reason = std::string(res.reason());
+        for (const auto& field : res.base()) {
+            metadata.headers.emplace_back(field.name_string(), field.value());
+        }
+    }
+
     if (res.result() != http::status::ok) {
+        if (on_response_) {
+            // Keep the error body for a client that asked for metadata, but cap it and give the read its own
+            // deadline: the stream runs with no read timeout (expires_never above), so a server that stalls
+            // mid-body would otherwise hang it.
+            socket.expires_after(std::chrono::seconds(30));
+            std::array<char, 8192> error_buf;
+            while (!parser.is_done() && metadata.result_text.size() < 65536 && is_current(generation)) {
+                res.body().data = error_buf.data();
+                res.body().size = std::min(error_buf.size(), 65536 - metadata.result_text.size());
+                const auto capacity = res.body().size;
+                auto [ec, n] = co_await http::async_read_some(stream, buffer, parser, asio::as_tuple(asio::use_awaitable));
+                metadata.result_text.append(error_buf.data(), capacity - res.body().size);
+                if (ec && ec != http::error::need_buffer) break;
+            }
+            if (is_current(generation)) on_response_(metadata);
+        }
         LOG_ERROR("HTTP Stream failed with status: {}", static_cast<int>(res.result()));
         on_error_(std::format("HTTP error: {}", std::string(res.reason())));
         co_return false;
     }
+    if (on_response_) on_response_(metadata);
+    throw_if_closed(generation);
 
     // Connection established successfully, unless close() ended the generation since the check above
     if (auto connecting = make_state(generation, Status::CONNECTING);

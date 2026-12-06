@@ -11,6 +11,7 @@ A high-performance C++ HTTP/WebSocket client library built on Boost.Beast with f
 
 - **HTTP/HTTPS Client**: Full support for GET, POST, PUT, PATCH, and DELETE methods
 - **HTTP Streaming**: Support for Server-Sent Events (SSE) and chunked response streaming
+- **Persistent HTTP Sessions**: `HttpSession` reuses one keep-alive connection for every request made through it
 - **Asynchronous WebSocket Client**: Built on Boost.Asio coroutines for high-performance async operations
 - **SSL/TLS Support**: Native support for secure `https://` and `wss://` connections with certificate and host name verification against the system trust roots
 - **Multiple Async APIs**: Synchronous, callback-based, and C++20 coroutine awaitable interfaces
@@ -442,12 +443,16 @@ asio::awaitable<Response> async_del(std::string_view url, std::string_view data 
 **Response Structure:**
 ```cpp
 struct Response {
-    uint32_t result_code;     // HTTP status code
-    std::string reason;       // Reason phrase of the status line, e.g. "OK"
-    std::string result_text;  // Response body or error message
-    bool is_ok() const;       // Returns true if status code is 2xx
+    uint32_t result_code;                                      // HTTP status code, 0 when no response arrived
+    std::string reason;                                        // Reason phrase of the status line, e.g. "OK"
+    std::string result_text;                                   // Response body or error message
+    std::vector<std::pair<std::string, std::string>> headers;  // Response headers, in the order received
+    std::string transport_error;                               // Why no response arrived; set by HttpSession only
+    bool is_ok() const;                                        // Returns true if status code is 2xx
 };
 ```
+
+`headers` is filled on every `Http` response, so `Content-Type`, `Retry-After` and the like are readable without digging through the body. `transport_error` is set only by `HttpSession`, and only when no response arrived: `result_code` is then 0, and `transport_error` says why. `Http` and `HttpStream` still report transport failures in `result_text` and through `onError`.
 
 **Example Usage - Synchronous:**
 ```cpp
@@ -505,6 +510,82 @@ int main() {
 
     ioc.run();
     return 0;
+}
+```
+
+### HttpSession Class
+
+`HttpSession` (`<slick/net/http_session.hpp>`) keeps one persistent HTTP/1.1 connection to an origin and reuses it for every request made through it. Requests run one at a time, in the order they were submitted. When the peer closes the connection, or a request fails, that connection is dropped and the next request opens a fresh one. The failed request is never replayed, not even when the peer had closed what looked like an idle keep-alive connection, which is what keeps a POST from going out twice. Any thread can submit, close or destroy a session. A closed session stays closed.
+
+**Constructors and options:**
+```cpp
+// Origin only, e.g. "https://api.example.com": no path beyond a trailing slash, query or fragment
+explicit HttpSession(std::string origin);
+HttpSession(std::string origin, Options options);
+
+struct Options {
+    std::chrono::milliseconds timeout{30000};   // name lookup, connect, handshake and the exchange
+    std::size_t body_limit = 16 * 1024 * 1024;  // largest response body accepted
+    // Pacing hooks, each returns the earliest time its step may start
+    std::function<std::chrono::steady_clock::time_point()> reserve_connection;  // before a new connection
+    std::function<std::chrono::steady_clock::time_point()> reserve_request;     // before a request
+};
+```
+
+The constructor throws `std::invalid_argument` for a URL with a path (a trailing `/` is allowed), a query or a fragment, a timeout of 0 or less, or a `body_limit` of 0.
+
+**Methods:**
+```cpp
+using Headers  = std::vector<std::pair<std::string, std::string>>;
+using Callback = std::function<void(Http::Response)>;
+
+Http::Response request(std::string method, std::string target, std::string body = {}, Headers headers = {});
+void async_request(std::string method, std::string target, std::string body, Headers headers,
+                   Callback callback, boost::asio::any_io_executor executor = {});
+asio::awaitable<Http::Response> co_request(std::string method, std::string target,
+                                          std::string body = {}, Headers headers = {});
+void close();
+```
+
+- `request()` blocks the calling thread until the response arrives, like the synchronous `Http` methods.
+- `async_request()` returns once the request is queued, then calls `callback` with the response. Without an executor the callback runs on a shared callback thread, in request order. With an executor (an `io_context` you run, a strand) it is posted there instead, and that executor must stay alive until the callback runs. A callback that throws does not stop the session.
+- `co_request()` is the awaitable form. Arguments are moved into the job before the coroutine first suspends, and the handler resumes on the coroutine's executor, which must stay alive until the request completes.
+- `close()` marks the session closed and cancels the pending I/O. The request in flight, and every request already queued, finishes with `transport_error` set to `HTTP session closed`. Requests made afterwards fail the same way, so make a new session to connect again.
+
+**Errors:** a request that never produces a response comes back with `result_code` 0 and `transport_error` set to `HTTP request timed out`, `HTTP session closed`, or the transport error text. A method, target or header that cannot be written safely fails the same way before anything connects, so a header cannot inject extra headers or requests: an unknown verb or a target that does not start with `/` gives `Invalid HTTP request`, and a CR or LF in a header gives `Invalid HTTP header`. A body over `body_limit` fails with Beast's `body_limit` error.
+
+**Example Usage - Blocking:**
+```cpp
+#include <slick/net/http_session.hpp>
+
+slick::net::HttpSession session("https://api.example.com");
+for (int i = 0; i < 3; ++i) {
+    auto rsp = session.request("GET", "/v1/prices");
+    if (rsp.is_ok()) {
+        std::cout << rsp.result_text << '\n';
+    }
+}
+```
+
+**Example Usage - Callbacks:**
+```cpp
+slick::net::HttpSession session("https://api.example.com");
+session.async_request("POST", "/v1/orders", order_json, {{"Content-Type", "application/json"}},
+    [](slick::net::Http::Response rsp) {
+        if (!rsp.transport_error.empty()) {
+            std::cerr << rsp.transport_error << '\n';
+        }
+    });
+```
+
+**Example Usage - Coroutine:**
+```cpp
+asio::awaitable<void> fetch_prices() {
+    slick::net::HttpSession session("https://api.example.com");
+    auto rsp = co_await session.co_request("GET", "/v1/prices");
+    if (rsp.is_ok()) {
+        std::cout << rsp.result_text << '\n';
+    }
 }
 ```
 
@@ -784,7 +865,8 @@ HttpStream(
     std::function<void()> onDisconnected,
     std::function<void(const char*, std::size_t)> onData,
     std::function<void(std::string)> onError,
-    std::vector<std::pair<std::string, std::string>>&& headers = {}
+    std::vector<std::pair<std::string, std::string>>&& headers = {},
+    std::function<void(const Http::Response&)> onResponse = {}
 )
 
 // Runs on executor; a null executor selects the shared service
@@ -795,9 +877,12 @@ HttpStream(
     std::function<void()> onDisconnected,
     std::function<void(const char*, std::size_t)> onData,
     std::function<void(std::string)> onError,
-    std::vector<std::pair<std::string, std::string>>&& headers = {}
+    std::vector<std::pair<std::string, std::string>>&& headers = {},
+    std::function<void(const Http::Response&)> onResponse = {}
 )
 ```
+
+**Response metadata:** `onResponse` runs once per session, as soon as the response header has arrived and before any body byte is read, and carries `result_code`, `reason` and `headers`. On success `onConnected` and `onData` follow. Any status other than 200 is not streamed. `onResponse` still gets the error body, capped at 64 KiB and read with a 30 s deadline of its own (a stream has no read timeout, so without it a server that stalls mid-body would hang the stream), and the session reports the failure through `onError` without calling `onConnected`. With `onResponse` left empty, none of this happens.
 
 **Methods:**
 - `void open()` - Start a session (starting the shared service first if the stream uses it). Does nothing while the stream is `CONNECTING` or `CONNECTED` (see [Open and close](#httpstream-class))
