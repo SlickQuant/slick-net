@@ -206,9 +206,7 @@ endif()
 install(DIRECTORY include/ DESTINATION include)
 
 # Install targets and create CMake config files
-install(TARGETS slick-net EXPORT slick-net-targets
-    ARCHIVE DESTINATION $<IF:$<CONFIG:Debug>,debug/lib,lib>
-    INCLUDES DESTINATION include)
+install(TARGETS slick-net EXPORT slick-net-targets INCLUDES DESTINATION include)
 
 install(EXPORT slick-net-targets
     FILE slick-net-targets.cmake
