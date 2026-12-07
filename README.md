@@ -23,7 +23,7 @@ A high-performance C++ HTTP/WebSocket client library built on Boost.Beast with f
 
 ## Dependencies
 
-- **Boost** (1.75+): beast, asio, context components
+- **Boost** (1.75+): beast and asio (header-only)
 - **OpenSSL**: For SSL/TLS support
 - **slick-stream-buffer-multiplexer** (2.2.1+) and **slick-dynamic-buffer** (1.0.2+): buffer backends for `Websocket<>`. CMake fetches them with FetchContent when no installed package is found. The multiplexer pulls in slick-stream-buffer 2.1.1+ and slick-queue 2.5.0+
 - **C++20 Compiler**: Required for coroutine support
@@ -55,7 +55,7 @@ Install the required packages (select the triplet that matches your platform):
 | macOS arm64 | `arm64-osx` | `arm64-osx-static` |
 
 ```bash
-vcpkg install boost-asio boost-beast boost-context boost-system openssl --triplet <triplet>
+vcpkg install boost-asio boost-beast boost-system openssl --triplet <triplet>
 ```
 
 Then pass the vcpkg toolchain file to CMake:

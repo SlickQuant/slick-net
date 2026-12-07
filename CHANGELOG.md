@@ -1,4 +1,4 @@
-# [v4.3.0] - unreleased
+# [v4.3.0] - 2026-12-06
 
 Adds `HttpSession`, one keep-alive HTTP connection reused across requests, and response headers on `Http::Response`.
 
@@ -10,6 +10,7 @@ Adds `HttpSession`, one keep-alive HTTP connection reused across requests, and r
 
 ## Changed
 - A Debug install of the static library goes to `debug/lib` and a Release install to `lib`, so a Debug and a Release install can share one prefix.
+- Boost.Context is no longer a declared dependency. slick-net never used it, so `find_package(Boost ...)` asks for `beast` only. Boost.Asio's own CMake target can still pull it in where it is installed.
 
 # [v4.2.0] - 2026-12-05
 

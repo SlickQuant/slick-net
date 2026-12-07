@@ -3,7 +3,7 @@
 include(CMakeFindDependencyMacro)
 
 # Find required dependencies
-find_dependency(Boost CONFIG COMPONENTS beast context)
+find_dependency(Boost CONFIG COMPONENTS beast)
 find_dependency(OpenSSL CONFIG)
 find_dependency(slick-stream-buffer-multiplexer @SLICK_NET_STREAM_BUFFER_MULTIPLEXER_MIN_VERSION@ CONFIG)
 find_dependency(slick-dynamic-buffer @SLICK_NET_DYNAMIC_BUFFER_MIN_VERSION@ CONFIG)

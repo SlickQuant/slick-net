@@ -40,7 +40,7 @@ if (LINK_STATICALLY)
     endif()
 endif()
 
-find_package(Boost CONFIG REQUIRED COMPONENTS beast context)
+find_package(Boost CONFIG REQUIRED COMPONENTS beast)
 find_package(OpenSSL CONFIG REQUIRED)
 
 # Minimum dependency versions. Each is used by find_package(), the FetchContent tag and - through
@@ -126,7 +126,6 @@ target_link_libraries(slick-net PUBLIC
     slick::dynamic_buffer
     Boost::asio
     Boost::beast
-    Boost::context
     OpenSSL::SSL
     OpenSSL::Crypto
 )
