@@ -14,6 +14,7 @@
 // #define LOG_ERROR(fmt, ...) std::cout << std::format("{:%Y-%m-%d %H:%M:%S} ", std::chrono::system_clock::now()) << "[ERROR] " << std::format(fmt, __VA_ARGS__) << std::endl
 
 #include <slick/net/http.hpp>
+#include <slick/net/http_session.hpp>
 #include <slick/net/detail/sse_parser.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -30,6 +31,7 @@
 #include <boost/asio/use_future.hpp>
 #include <boost/asio/write.hpp>
 #include <format>
+#include <future>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -403,6 +405,31 @@ TEST_F(HttpTest, SyncGet_Ipv6LiteralWithPort) {
     auto response = Http::get(std::format("http://[::1]:{}/host?v=6", server->port()));
     EXPECT_EQ(response.result_code, 200) << response.result_text;
     EXPECT_EQ(response.result_text, std::format("GET /host?v=6 host=[::1]:{}", server->port()));
+}
+
+// Regression: `HttpSession` sent with `tls ? co_await exchange(*tls, job) : co_await exchange(*plain, job)`.
+// GCC awaits both arms there, so every request also ran on the null stream. GCC 15 Debug aborted on
+// libstdc++'s null `unique_ptr` assertion, and an optimized build crashed.
+TEST_F(HttpTest, PlainHttpSession_EveryEntryPointReachesLoopbackServer) {
+    local_echo_server server;
+    HttpSession session{std::format("http://127.0.0.1:{}", server.port())};
+    const auto host = std::format("host=127.0.0.1:{}", server.port());
+
+    auto sync_response = session.request("GET", "/host");
+    EXPECT_EQ(sync_response.result_code, 200) << sync_response.transport_error;
+    EXPECT_EQ(sync_response.result_text, "GET /host " + host);
+
+    std::promise<Http::Response> done;
+    auto future = done.get_future();
+    session.async_request("PUT", "/host", "cb", {}, [&](Http::Response r) { done.set_value(std::move(r)); });
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto async_response = future.get();
+    EXPECT_EQ(async_response.result_code, 200) << async_response.transport_error;
+    EXPECT_EQ(async_response.result_text, "PUT /host " + host + " cb");
+
+    auto awaitable_response = run_awaitable(session.co_request("POST", "/host", "coro"));
+    EXPECT_EQ(awaitable_response.result_code, 200) << awaitable_response.transport_error;
+    EXPECT_EQ(awaitable_response.result_text, "POST /host " + host + " coro");
 }
 
 // Regression: the session was chosen with `co_await (use_ssl ? ssl_session(std::move(host), ...)

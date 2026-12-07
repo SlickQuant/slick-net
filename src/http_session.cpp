@@ -174,7 +174,13 @@ struct HttpSession::Impl : std::enable_shared_from_this<Impl> {
                     check();
                 }
                 arm_deadline();
-                result = tls ? co_await exchange(*tls, job) : co_await exchange(*plain, job);
+                // Keep this an if/else: GCC awaits both arms of a `tls ? co_await ... : co_await ...`
+                // conditional (PR 98691), so the request also ran on the null stream.
+                if (tls) {
+                    result = co_await exchange(*tls, job);
+                } else {
+                    result = co_await exchange(*plain, job);
+                }
             } catch (const std::exception& e) {
                 result = failure(closed.load() ? "HTTP session closed" : expired ? "HTTP request timed out" : e.what());
                 reset();

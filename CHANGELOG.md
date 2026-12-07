@@ -1,3 +1,10 @@
+# [v4.3.1] - 2026-12-07
+
+Fixes `HttpSession` in GCC builds.
+
+## Fixed
+- Every `HttpSession` request crashed in a GCC build, whether `http://` or `https://`. `HttpSession` picked the stream with `tls ? co_await ... : co_await ...`, and GCC awaits both arms of that conditional ([PR 98691](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=98691)), so each request also ran on the null stream. GCC 15 Debug builds aborted on libstdc++'s null `unique_ptr` assertion. Optimized builds crashed. Clang and MSVC builds were unaffected.
+
 # [v4.3.0] - 2026-12-06
 
 Adds `HttpSession`, one keep-alive HTTP connection reused across requests, and response headers on `Http::Response`.

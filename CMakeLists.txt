@@ -17,7 +17,7 @@ if (LINK_STATICALLY)
 endif()
 
 project(slick-net
-    VERSION 4.3.0
+    VERSION 4.3.1
     LANGUAGES CXX
 )
 
